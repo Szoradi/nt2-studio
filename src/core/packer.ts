@@ -18,8 +18,8 @@ const SECTIONS = [
 type Section = (typeof SECTIONS)[number];
 export type Layout = Record<Section, number>;
 
-function assemblePlayer(origin: number, zp: number, layout: Layout, song: Song) {
-  return assemble(PLAYER_SOURCE, origin, {
+function assemblePlayer(origin: number, zp: number, layout: Layout, song: Song, source = PLAYER_SOURCE) {
+  return assemble(source, origin, {
     ...layout,
     vtemp1: zp & 0xff,
     vtemp2: (zp + 1) & 0xff,
@@ -30,13 +30,16 @@ function assemblePlayer(origin: number, zp: number, layout: Layout, song: Song) 
 }
 
 const DUMMY_LAYOUT = Object.fromEntries(SECTIONS.map((s, i) => [s, 0x4000 + i * 0x400])) as Layout;
-let playerSizeCache = 0;
-export function playerSize(): number {
-  if (!playerSizeCache) {
+const playerSizeCache = new Map<string, number>();
+/** Size of the assembled player. `source` is for a variant of the playroutine; the default is the standard one. */
+export function playerSize(source = PLAYER_SOURCE): number {
+  let size = playerSizeCache.get(source);
+  if (!size) {
     const dummy = { hrParam: 0, firstWave: 9 } as Song;
-    playerSizeCache = assemblePlayer(0x1000, 0xfc, DUMMY_LAYOUT, dummy).bytes.length;
+    size = assemblePlayer(0x1000, 0xfc, DUMMY_LAYOUT, dummy, source).bytes.length;
+    playerSizeCache.set(source, size);
   }
-  return playerSizeCache;
+  return size;
 }
 
 export interface PackStats {
@@ -123,11 +126,15 @@ function buildMusic(song: Song, dataStart: number): { layout: Layout; bytes: Uin
   return { layout, bytes, header: music.header };
 }
 
-/** Player + music, without a load address. Init = start (A = subtune), play = start + 3. */
-export function packNormal(song: Song, start: number, zp: number): { bytes: Uint8Array; stats: PackStats } {
-  const pSize = playerSize();
+/**
+ * Player + music, without a load address. Init = start (A = subtune), play = start + 3.
+ * `source` replaces the playroutine's source, for a variant of it (for example one that leaves a
+ * SID voice alone); it must keep the same labels and entry points.
+ */
+export function packNormal(song: Song, start: number, zp: number, source = PLAYER_SOURCE): { bytes: Uint8Array; stats: PackStats } {
+  const pSize = playerSize(source);
   const music = buildMusic(song, start + pSize);
-  const player = assemblePlayer(start, zp, music.layout, song).bytes;
+  const player = assemblePlayer(start, zp, music.layout, song, source).bytes;
   const bytes = new Uint8Array(player.length + music.bytes.length);
   bytes.set(player, 0);
   bytes.set(music.bytes, player.length);
