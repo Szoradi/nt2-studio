@@ -65,6 +65,7 @@ export function edit(fn: () => boolean | void, merge = false): boolean {
   const before = cloneSong(S.song);
   if (fn() === false) {
     S.song = before;
+    clampCursors(); // a rejected edit may have moved a cursor past the restored list
     listener(false);
     return false;
   }
@@ -214,8 +215,9 @@ export function trackHex(digit: number) {
 function trackDeleteAt(t: number[], r: number) {
   if (r >= t.length) return;
   t.splice(r, 1);
+  // Only a track that still ends in 00 + loop position has a loop position to move
   const last = t.length - 1;
-  if (last >= 0 && t[last] > r) t[last]--;
+  if (last > 0 && t[last - 1] === 0 && t[last] > r) t[last]--;
 }
 
 export function trackDelete() {
@@ -239,7 +241,7 @@ export function trackInsert() {
     if (r >= t.length || t.length >= MAX_SONGLEN - 1) return false;
     t.splice(r, 0, t[r]);
     const last = t.length - 1;
-    if (t[last] > r) t[last]++;
+    if (last > 0 && t[last - 1] === 0 && r < last - 1 && t[last] > r) t[last]++;
     return tracksFit();
   });
 }
@@ -247,13 +249,21 @@ export function trackInsert() {
 /** Shift+Enter: put the first unused pattern at the cursor and open it. */
 export function trackNewPattern(): boolean {
   const c = S.trkCh, r = S.trkRow[c];
-  const free = S.song.patterns.findIndex(p => p.length === 0);
+  // Empty and not yet in a track, so two presses in a row do not hand out the same pattern
+  const free = S.song.patterns.findIndex((p, i) => p.length === 0 && !patternUsed(i + 1));
   if (free < 0 || r >= MAX_SONGLEN - 1) return false;
   const ok = edit(() => {
     const t = curTracks()[c];
-    if (r === t.length) t.push(0);
-    t[r] = free + 1;
-    return tracksFit();
+    const end = t.length - 2;
+    // On the 00 + loop position that ends the track, insert before it instead of overwriting it
+    if (end >= 0 && t[end] === 0 && r >= end) {
+      t.splice(end, 0, free + 1);
+      S.trkRow[c] = end;
+    } else {
+      if (r === t.length) t.push(0);
+      t[r] = free + 1;
+    }
+    return t.length < MAX_SONGLEN && tracksFit();
   });
   if (ok) { S.pattNum[c] = free + 1; S.pattRow[c] = 0; }
   return ok;
@@ -263,7 +273,7 @@ export function trackNewPattern(): boolean {
 // Patterns
 // ---------------------------------------------------------------------------
 
-function patternFits(rows: Row[]): boolean {
+export function patternFits(rows: Row[]): boolean {
   if (rows.length > MAX_PATTLEN || packedPatternSize(rows) > MAX_PATTLEN) {
     onError('Pattern is full (192 bytes packed)');
     return false;
@@ -531,6 +541,7 @@ export function tableHex(digit: number) {
   const t = S.tblNum, r = S.tblRow[t];
   const ok = edit(() => {
     const tbl = S.song.tables[t];
+    if (r > tbl.left.length) return false;
     if (r === tbl.left.length) {
       if (tbl.left.length >= MAX_TBLLEN) return false;
       tbl.left.push(0);
@@ -652,6 +663,13 @@ function adjustPatternCmds(song: Song, above: number, delta: number) {
 export function commandInsert() {
   edit(() => {
     const cmds = S.song.commands;
+    // The last command would fall off the end, and rows using it would point at nothing
+    const last = cmds[MAX_CMD - 1];
+    if (last.ad || last.sr || last.wave || last.pulse || last.filt || last.name
+      || S.song.patterns.some(rows => rows.some(r => (r.cmd & 0x7f) === MAX_CMD))) {
+      onError('Cannot insert: command 7F is in use and would be pushed off the end of the list');
+      return false;
+    }
     cmds.splice(S.cmdNum, 0, emptyCommand());
     cmds.length = MAX_CMD;
     adjustPatternCmds(S.song, S.cmdNum, 1);
@@ -774,8 +792,13 @@ export function instSetAdsr(i: number, field: 'ad' | 'sr', v: number, merge = fa
   edit(() => { S.song.commands[i][field] = v & 0xff; }, merge);
 }
 
+/** The song format stores names as ASCII 20-7E: accented letters lose their accent, the rest is dropped. */
+export function asciiName(name: string): string {
+  return name.normalize('NFD').replace(/[^\x20-\x7e]/g, '');
+}
+
 export function instSetName(i: number, name: string, merge = false) {
-  edit(() => { S.song.commands[i].name = name.slice(0, MAX_CMDNAMELEN).replace(/\s+$/, ''); }, merge);
+  edit(() => { S.song.commands[i].name = asciiName(name).slice(0, MAX_CMDNAMELEN).replace(/\s+$/, ''); }, merge);
 }
 
 /** Add a step after row `after` of a program, or as its first step when `after` is -1. */

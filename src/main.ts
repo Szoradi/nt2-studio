@@ -1,12 +1,12 @@
 import {
-  type Song, newSong, hex2, hex4, scanUsage, trackProblem, KEYON, KEYOFF, LASTNOTE, MAX_PATTLEN, MAX_TBLLEN,
+  type Song, newSong, hex2, hex4, scanUsage, trackProblem, exportTrackProblem, KEYON, KEYOFF, LASTNOTE, MAX_PATTLEN, MAX_TBLLEN,
   MAX_CMD, MAX_CMDNAMELEN, MAX_SONGLEN,
 } from './core/song.ts';
 import { loadSongFile, saveSongFile, isSongFile } from './core/songfile.ts';
 import { isD64, d64Directory, d64ReadFile } from './core/d64.ts';
 import { importPacked } from './core/sidimport.ts';
 import { packNormal, packGamemusic, makeSid, withLoadAddress } from './core/packer.ts';
-import { export4k, MAX_4K_ROWS, type Export4k } from './core/export4k.ts';
+import { export4k, notesOutsideTable, MAX_4K_ROWS, type Export4k } from './core/export4k.ts';
 import { verify4k } from './core/verify4k.ts';
 import { WebSid, loadWebSidModule } from './audio/websid.ts';
 import { Engine } from './audio/engine.ts';
@@ -33,10 +33,12 @@ let output: AudioOutput | null = null;
 async function initEngine() {
   try {
     const mod = await loadWebSidModule(import.meta.env.BASE_URL + 'websid/');
-    engine = new Engine(new WebSid(mod), OUTPUT_RATE);
-    engine.model = $<HTMLSelectElement>('sel-model').value as '6581' | '8580';
-    engine.setSong(S.song);
-    engine.onStoppedFrame = heldStepFrame;
+    // Only an engine that took the song becomes the app's engine: a half-set-up one would throw on every edit
+    const made = new Engine(new WebSid(mod), OUTPUT_RATE);
+    made.model = $<HTMLSelectElement>('sel-model').value as '6581' | '8580';
+    made.setSong(S.song);
+    made.onStoppedFrame = heldStepFrame;
+    engine = made;
     applyMutes(); // a mute switch may have been clicked while the emulator was loading
     showStatus('Ready. Press F1 to play, F8 for help.');
   } catch (err) {
@@ -176,7 +178,10 @@ function tick() {
           for (let c = 0; c < 3; c++) {
             if (!S.follow[c]) continue;
             const n = st.channels[c].pattNum;
-            if (n >= 1 && n <= 127) S.pattNum[c] = n;
+            if (n < 1 || n > 127 || S.pattNum[c] === n) continue;
+            S.pattNum[c] = n;
+            // A selection made in the pattern that was showing must not act on this one
+            if (S.sel && S.sel.panel === 'pattern' && S.sel.idx === c) S.sel = null;
           }
           E.clampCursors();
         }
@@ -191,7 +196,9 @@ function tick() {
 let autosaveTimer = 0;
 function onStateChanged(songChanged: boolean) {
   if (songChanged) {
-    engine?.updateSong(S.song);
+    // A sound engine error must not stop the screen and the autosave from following the edit
+    try { engine?.updateSong(S.song); }
+    catch (err) { showStatus(`Sound is unavailable: ${(err as Error).message}`, true); }
     syncGlobals();
     clearTimeout(autosaveTimer);
     autosaveTimer = window.setTimeout(autosave, 800);
@@ -232,7 +239,7 @@ const STORE_KEY = 'nt2studio.song';
 const RECENT_KEY = 'nt2studio.recent';
 const MAX_RECENT = 12;
 
-interface StoredSong { name: string; data: string; time?: number; example?: string; copy?: boolean }
+interface StoredSong { name: string; data: string; time?: number; example?: string; copy?: boolean; otherTab?: boolean }
 
 /**
  * Set while the song in the editor is one of the bundled examples ("title by author"): another
@@ -329,17 +336,48 @@ function applyBarForSong() {
   if (el) el.value = String(S.barFrames);
 }
 
-function autosave() {
+/** What this tab last read from or wrote to the autosave slot; null before the first read. */
+let lastStored: string | null = null;
+let autosaveFailed = false;
+
+/** Returns false when the song could not be stored; the first failure is also shown. */
+function autosave(): boolean {
   try {
     const stored: StoredSong = { name: S.fileName, data: toBase64(saveSongFile(S.song)) };
     if (exampleOf) { stored.example = exampleOf; stored.copy = exampleCopy; }
-    localStorage.setItem(STORE_KEY, JSON.stringify(stored));
-  } catch { /* storage may be unavailable */ }
+    // The slot is shared by every tab of the editor. A song another tab put there since this tab
+    // last looked goes to Recent instead of being overwritten.
+    const there = localStorage.getItem(STORE_KEY);
+    if (there && lastStored !== null && there !== lastStored) {
+      try {
+        const other = JSON.parse(there) as StoredSong;
+        if (other.data !== stored.data && other.data !== EMPTY_SONG_DATA) {
+          // One such copy per song name: two tabs that are both being edited overwrite each other
+          // at every autosave, and must not push the songs kept by New and Open out of the list
+          const list = readRecent().filter(r => !(r.name === other.name && (r.data === other.data || r.otherTab)));
+          list.unshift({ ...other, time: Date.now(), otherTab: true });
+          localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
+        }
+      } catch { /* not a stored song: nothing to keep */ }
+    }
+    const raw = JSON.stringify(stored);
+    localStorage.setItem(STORE_KEY, raw);
+    lastStored = raw;
+    autosaveFailed = false;
+    return true;
+  } catch (err) {
+    // Shown after the caller is done, so its own status line ("Loaded ...") does not replace the warning
+    const message = `Autosave is not working (${(err as Error).message}): save the song to a file to keep it`;
+    if (!autosaveFailed) queueMicrotask(() => showStatus(message, true));
+    autosaveFailed = true;
+    return false;
+  }
 }
 
 function restoreAutosave(): boolean {
   try {
     const raw = localStorage.getItem(STORE_KEY);
+    lastStored = raw ?? '';
     if (!raw) return false;
     const { name, data, example, copy } = JSON.parse(raw) as StoredSong;
     E.replaceSong(loadSongFile(fromBase64(data)), name);
@@ -361,24 +399,37 @@ function readRecent(): StoredSong[] {
 }
 
 /** Keep a copy of the current song before it is replaced, so New / Open / Examples never lose work. */
-function keepInRecent(): boolean {
+function keepInRecent(): 'kept' | 'empty' | 'failed' {
   try {
     const data = toBase64(saveSongFile(S.song));
-    if (data === EMPTY_SONG_DATA) return false;
+    if (data === EMPTY_SONG_DATA) return 'empty';
     const list = readRecent().filter(r => !(r.name === S.fileName && r.data === data));
     const entry: StoredSong = { name: S.fileName, data, time: Date.now() };
     if (exampleOf) { entry.example = exampleOf; entry.copy = exampleCopy; }
     list.unshift(entry);
     localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
-    return true;
+    return 'kept';
   } catch {
-    return false;
+    return 'failed';
   }
 }
 
-/** Replace the song in the editor. Returns true if the previous song was kept under Recent. */
+/** Counts the songs the editor has held, so work that waited on a dialog can tell the song was replaced meanwhile. */
+let songGeneration = 0;
+
+/**
+ * Replace the song in the editor. Returns true if the previous song was kept under Recent.
+ * Throws when it could not be kept and the user chose not to lose it.
+ */
 function setSong(song: Song, name: string, handle: FileHandle | null = null): boolean {
-  const kept = keepInRecent();
+  const keep = keepInRecent();
+  if (keep === 'failed' && !confirm('The current song could not be kept under Recent (the browser\'s storage is full or blocked).\n\nReplace it anyway? It will be lost unless it is saved to a file.')) {
+    throw new Error('Kept the current song: nothing was loaded');
+  }
+  const kept = keep === 'kept';
+  songGeneration++;
+  // The export dialog's SID header fields belong to the song that was replaced
+  for (const id of ['ex-title', 'ex-author', 'ex-released']) $<HTMLInputElement>(id).value = '';
   exampleOf = ''; // whoever loads an example sets it again
   exampleCopy = false;
   engine?.stop();
@@ -478,6 +529,14 @@ function openBytes(bytes: Uint8Array, name: string, handle: FileHandle | null = 
   } catch (err) { showStatus((err as Error).message, true); }
 }
 
+/** Open a file object from the file input or a drop. */
+async function openDropped(f: File) {
+  let bytes: Uint8Array;
+  try { bytes = new Uint8Array(await f.arrayBuffer()); }
+  catch (err) { showStatus(`Could not open ${f.name}: ${(err as Error).message}`, true); return; }
+  openBytes(bytes, f.name);
+}
+
 async function openFile() {
   if (fsApi.showOpenFilePicker) {
     try {
@@ -491,34 +550,47 @@ async function openFile() {
   }
   const input = $<HTMLInputElement>('file-input');
   input.value = '';
-  input.onchange = async () => {
+  input.onchange = () => {
     const f = input.files?.[0];
-    if (f) openBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+    if (f) void openDropped(f);
   };
   input.click();
 }
 
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
+
 /** Save writes back to the file the song was opened from or last saved to; Save As picks a new one. */
 async function saveSong(saveAs = false) {
   if (refuseForExample('saved')) return;
-  const bytes = saveSongFile(S.song);
+  let bytes: Uint8Array;
+  try { bytes = saveSongFile(S.song); }
+  catch (err) { showStatus(`Could not save: ${(err as Error).message}`, true); return; }
   // An example that may be saved goes to a file of the user's own, under a name that says it is a copy
   const copyOf = exampleOf;
   const saveName = copyOf && !/-copy$/.test(S.fileName) ? `${S.fileName}-copy` : S.fileName;
+  // The picker and the write take time, and the song can be replaced or edited meanwhile (an
+  // example still loading, a key pressed): what is saved is the song as it was when Save was pressed
+  const generation = songGeneration;
+  let handle = fileHandle;
   try {
-    if ((saveAs || !fileHandle || copyOf) && fsApi.showSaveFilePicker) {
-      fileHandle = await fsApi.showSaveFilePicker({
+    if ((saveAs || !handle || copyOf) && fsApi.showSaveFilePicker) {
+      handle = await fsApi.showSaveFilePicker({
         suggestedName: `${saveName}.nt2`,
         types: [{ description: 'NinjaTracker 2 song', accept: { 'application/octet-stream': ['.nt2'] } }],
       });
     }
-    if (fileHandle) {
-      const w = await fileHandle.createWritable();
+    if (handle) {
+      const w = await handle.createWritable();
       await w.write(bytes as BlobPart);
       await w.close();
-      S.fileName = fileHandle.name.replace(/\.[^.]+$/, '');
+      if (generation !== songGeneration) {
+        showStatus(`Saved the previous song to ${handle.name}`);
+        return;
+      }
+      fileHandle = handle;
+      S.fileName = handle.name.replace(/\.[^.]+$/, '');
       storeBar();
-      showStatus(copyOf ? `Saved a copy of ${copyOf} to ${fileHandle.name}` : `Saved to ${fileHandle.name}`);
+      showStatus(copyOf ? `Saved a copy of ${copyOf} to ${handle.name}` : `Saved to ${handle.name}`);
     } else {
       S.fileName = saveName;
       download(bytes, `${S.fileName}.nt2`);
@@ -531,7 +603,8 @@ async function saveSong(saveAs = false) {
   // The saved copy is the user's own song from here on
   exampleOf = '';
   exampleCopy = false;
-  S.dirty = false;
+  // Edits made while the picker was open are not in the file
+  if (sameBytes(saveSongFile(S.song), bytes)) S.dirty = false;
   syncGlobals();
   autosave();
   renderAll(engine?.state ?? null);
@@ -583,11 +656,15 @@ function buildExport(): { bytes: Uint8Array; ext: string; info: string; x4k?: Ex
   const u = scanUsage(S.song);
   for (let s = 0; s <= u.lastSong; s++) {
     S.song.tracks[s].forEach((t, c) => {
-      const p = t.length ? trackProblem(t) : 'is empty';
+      const p = exportTrackProblem(S.song, t);
       if (p) throw new Error(`Subtune ${hex2(s)} track ${c + 1}: ${p}`);
     });
   }
-  const summary = `${u.lastSong + 1} subtune(s), ${u.lastPatt + 1} patterns, ${u.lastLegatoCmd} commands`;
+  const outside: string[] = [];
+  for (let s = 0; s <= u.lastSong; s++) if (notesOutsideTable(S.song, s)) outside.push(hex2(s));
+  const summary = `${u.lastSong + 1} subtune(s), ${u.lastPatt + 1} patterns, ${u.lastLegatoCmd} commands` +
+    (outside.length ? `\nWarning: subtune ${outside.join(', ')} may have a note that a transpose or wavetable note offset takes outside C-1 to B-7. ` +
+      'The player then reads past the frequency table, and the export will not sound like the editor there.' : '');
   if (format === 'game') {
     const g = packGamemusic(S.song, addr);
     const withAddr = $<HTMLInputElement>('ex-loadaddr').checked;
@@ -812,12 +889,12 @@ function patternKey(e: KeyboardEvent): boolean {
           // New command: first unused one
           const free = S.song.commands.findIndex(k => !(k.ad || k.sr || k.wave || k.pulse || k.filt || k.name));
           if (free >= 0) {
-            E.edit(() => {
+            if (E.edit(() => {
               const rr = E.curPattern();
               if (r === rr.length) rr.push({ note: KEYOFF, cmd: 0, dur: 0 });
               rr[r].cmd = free + 1;
-            });
-            gotoCommand(free + 1);
+              return E.patternFits(rr);
+            })) gotoCommand(free + 1);
           }
           return true;
         }
@@ -1287,7 +1364,10 @@ function hexField(id: string, apply: (v: number) => void) {
 
 function wireToolbar() {
   const on = (id: string, fn: () => void) => $(id).addEventListener('click', () => { ensureAudio(); fn(); ($(id) as HTMLElement).blur(); });
-  on('btn-new', () => { const kept = setSong(newSong(), 'untitled'); showStatus(`New song.${keptNote(kept)}`); });
+  on('btn-new', () => {
+    try { const kept = setSong(newSong(), 'untitled'); showStatus(`New song.${keptNote(kept)}`); }
+    catch (err) { showStatus((err as Error).message, true); }
+  });
   on('btn-open', () => void openFile());
   on('btn-recent', openRecent);
   on('btn-pclear', () => { S.focus = 'pattern'; E.patternClear(); showStatus(`Cleared pattern ${hex2(S.pattNum[S.pattCh])} (Ctrl+Z to undo)`); });
@@ -1362,6 +1442,8 @@ function wireToolbar() {
   // Like Save: where the browser can write files, ask where to put the export; otherwise download it
   if (fsApi.showSaveFilePicker) $('ex-go').textContent = 'Save…';
   $('ex-go').addEventListener('click', async () => {
+    // The song can have changed under the open dialog (an example that was still loading)
+    if (refuseForExample('exported')) { $<HTMLDialogElement>('dlg-export').close(); return; }
     try {
       const out = buildExport();
       let name = `${S.fileName}.${out.ext}`;
@@ -1469,11 +1551,14 @@ window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', async e => {
   e.preventDefault();
   const f = e.dataTransfer?.files?.[0];
-  if (f) openBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+  if (f) await openDropped(f);
 });
 $('main').addEventListener('mousedown', onMouseDown);
 window.addEventListener('resize', () => renderAll(engine?.state ?? null));
-window.addEventListener('beforeunload', autosave);
+window.addEventListener('beforeunload', e => {
+  // With no autosave, closing the tab would lose unsaved work: let the browser ask
+  if (!autosave() && S.dirty) e.preventDefault();
+});
 
 // The app starts with the keyboard in Patterns: if that column was left folded, start in one that shows
 focusOpenPanel();

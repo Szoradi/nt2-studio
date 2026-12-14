@@ -67,13 +67,15 @@ interface SidWindow {
 export function loadWebSidModule(baseUrl: string): Promise<EmscriptenModule> {
   return new Promise((resolve, reject) => {
     const w = window as unknown as SidWindow;
+    // If the .wasm file cannot be fetched the runtime never reports anything: give up after a while
+    const timer = setTimeout(() => reject(new Error('The WebSid emulator did not start (its .wasm file may not have loaded)')), 30000);
     w.WASM_SEARCH_PATH = baseUrl;
     const script = document.createElement('script');
     script.src = baseUrl + 'backend_websid.js';
     script.onerror = () => reject(new Error('Could not load the WebSid emulator'));
     script.onload = () => {
       const state = w.spp_backend_state_SID;
-      const done = () => resolve(w.backend_SID!.Module);
+      const done = () => { clearTimeout(timer); resolve(w.backend_SID!.Module); };
       if (!state || !w.backend_SID) reject(new Error('WebSid did not initialise'));
       else if (!state.notReady) done();
       else state.adapterCallback = done;

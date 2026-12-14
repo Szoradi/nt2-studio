@@ -491,11 +491,17 @@ export function wireInstruments(host: InstrumentHost) {
     if (el instanceof HTMLSelectElement || (el instanceof HTMLInputElement && el.type !== 'text' && el.type !== 'number')) el.blur();
   });
   panel.addEventListener('mousedown', e => {
-    if ((e.target as HTMLElement).closest('[data-a="test"]')) host.test();
+    if (e.button !== 0 || !(e.target as HTMLElement).closest('[data-a="test"]')) return;
+    host.test();
+    // Release the note wherever the button is let go, also off the Test button or outside the window
+    const off = () => {
+      window.removeEventListener('mouseup', off);
+      window.removeEventListener('blur', off);
+      host.keyOff();
+    };
+    window.addEventListener('mouseup', off);
+    window.addEventListener('blur', off);
   });
-  for (const ev of ['mouseup', 'mouseleave'] as const) {
-    panel.addEventListener(ev, e => { if ((e.target as HTMLElement).closest?.('[data-a="test"]')) host.keyOff(); });
-  }
   panel.addEventListener('click', e => {
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-a]');
     if (!el) return;

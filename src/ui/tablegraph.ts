@@ -306,6 +306,7 @@ const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v
 
 function onMove(e: MouseEvent) {
   if (!drag) return;
+  if (!(e.buttons & 1)) { onUp(); return; } // the button was let go where no mouseup reached us
   const { geom: gm, h } = drag;
   const svg = document.querySelector<SVGElement>(`svg.tg[data-t="${gm.t}"]`);
   if (!svg) return;
@@ -333,6 +334,7 @@ function onMove(e: MouseEvent) {
 function onUp() {
   window.removeEventListener('mousemove', onMove);
   window.removeEventListener('mouseup', onUp);
+  window.removeEventListener('blur', onUp);
   drag = null;
   notify();
 }
@@ -344,7 +346,7 @@ export function graphMouseDown(e: MouseEvent) {
   S.focus = 'inst';
   S.sel = null;
   const geom = svg ? geoms[parseInt(svg.dataset.t!, 10)] : null;
-  if (el && svg && geom) {
+  if (el && svg && geom && e.button === 0) {
     const h = showns[geom.t][parseInt(el.dataset.h!, 10)];
     if (h) {
       const box = svg.getBoundingClientRect();
@@ -352,6 +354,7 @@ export function graphMouseDown(e: MouseEvent) {
       drag = { geom: { ...geom }, h: { ...h }, dx: e.clientX - box.left - h.x, dy: e.clientY - box.top - h.y, merged: false };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
       e.preventDefault();
     }
   }

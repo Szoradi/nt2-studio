@@ -88,6 +88,11 @@ export class Engine {
     this.lens = song.tracks.map(t => t.map(c => c.length));
     this.emu.write(this.sym.vhrparam + 1, song.hrParam);
     this.emu.write(this.sym.vfirstwave + 1, song.firstWave);
+    // A pattern loop that borrowed the empty pattern 7F as silence: once the song puts rows there,
+    // start the loop again so the silent channels are muted instead of playing those rows
+    if (this.scratchActive && !this.muteOthers && next[SILENT_SLOT - EDIT_DATA] !== 0) {
+      this.playPattern(this.patternLoop, this.loopChannel, this.loopSilent);
+    }
   }
 
   setModel(model: '6581' | '8580') {

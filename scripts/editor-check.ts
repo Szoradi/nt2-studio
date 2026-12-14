@@ -1,10 +1,11 @@
 // Checks editor logic that needs no browser: where "play from cursor" starts.
 import { readFileSync, readdirSync } from 'node:fs';
-import { loadSongFile } from '../src/core/songfile.ts';
+import { loadSongFile, saveSongFile } from '../src/core/songfile.ts';
+import * as E from '../src/ui/editor.ts';
 import {
   S, replaceSong, cursorStart, trackTimeline, undo, programAt, programUsers, rowsPlayed, carriedDur, instStepRange, instMoveStep, instRemoveProgram, instClear,
 } from '../src/ui/editor.ts';
-import { patternDuration, newSong, emptyCommand } from '../src/core/song.ts';
+import { patternDuration, newSong, emptyCommand, scanUsage, trackProblem } from '../src/core/song.ts';
 
 let fail = 0;
 const check = (ok: boolean, what: string) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${what}`); if (!ok) fail++; };
@@ -189,6 +190,66 @@ check(table(0) === '21:0 41:0 ff:1' && ptrs(0, 2) === '0,1', 'clear: a program a
   S.focus = 'pattern'; S.pattCh = 0; S.pattNum[0] = 2; S.trkRow[0] = 2; S.pattRow[0] = 2;
   const at = cursorStart();
   check(!!at && at !== 'notInTrack' && at.time === 34 + 24, 'carried: play from the cursor counts the rows above it with the carried duration');
+}
+
+// ---------------------------------------------------------------- fixes from the December review
+{
+  const blank = () => { const s = newSong(); replaceSong(s, 'check'); return s; };
+  // Deleting a whole track must not renumber its patterns once the loop mark is gone
+  let song = blank();
+  song.tracks[0][0] = [0x10, 0x11, 0x12, 0, 0];
+  S.focus = 'tracks'; S.trkCh = 0; S.trkRow[0] = 4;
+  S.sel = { panel: 'tracks', idx: 0, anchor: 1 };
+  E.trackDelete();
+  check(S.song.tracks[0][0].join(',') === '16', 'tracks: deleting rows 1 to the end leaves the first pattern number alone');
+  song = blank();
+  song.tracks[0][0] = [1, 2, 3, 0, 2];
+  S.focus = 'tracks'; S.trkCh = 0; S.trkRow[0] = 0; S.sel = null;
+  E.trackDelete();
+  check(S.song.tracks[0][0].join(',') === '2,3,0,1', 'tracks: deleting a row before the loop position moves the loop position');
+
+  // Shift+Enter on the loop mark inserts before it
+  blank();
+  S.focus = 'tracks'; S.trkCh = 0; S.trkRow[0] = 1;
+  E.trackNewPattern();
+  check(S.song.tracks[0][0].join(',') === '1,2,0,0', 'tracks: a new pattern on the loop mark is inserted before it');
+
+  // Inserting a command must not push a used command 7F off the end
+  song = blank();
+  song.commands[126] = { ...emptyCommand(), ad: 0x11, name: 'last' };
+  song.patterns[0] = [{ note: 0x30, cmd: 0x7f, dur: 10 }];
+  S.cmdNum = 0;
+  E.commandInsert();
+  check(S.song.commands[126].name === 'last' && S.song.patterns[0][0].cmd === 0x7f, 'commands: insert is refused while command 7F is in use');
+
+  // A rejected table paste must not leave the cursor past the end
+  song = blank();
+  song.tables[0] = { left: Array(250).fill(0x41), right: Array(250).fill(0) };
+  S.focus = 'tables'; S.tblNum = 0; S.tblRow[0] = 0; S.sel = { panel: 'tables', idx: 0, anchor: 9 };
+  E.copy();
+  S.sel = null; S.tblRow[0] = 249;
+  E.paste();
+  check(S.song.tables[0].left.length === 250 && S.tblRow[0] <= 250, 'tables: a paste that does not fit leaves the table and the cursor in range');
+
+  check(E.asciiName('Bőgő hárfa') === 'Bogo harfa', 'names: accents are removed, as the song format stores ASCII only');
+
+  // Core: a song that names no command still exports command 1
+  song = newSong();
+  song.commands[0] = { ...emptyCommand(), ad: 0x09, sr: 0xa9, wave: 1 };
+  song.tables[0] = { left: [0x41, 0xff], right: [0, 0] };
+  song.patterns[0] = [{ note: 0x30, cmd: 0, dur: 10 }];
+  check(scanUsage(song).lastCmd === 1, 'export: command 1 is kept when no row names a command');
+
+  // Core: a file cut short is an error, not a half-empty song
+  const whole = saveSongFile(song);
+  let threw = false;
+  try { loadSongFile(whole.subarray(0, whole.length - 5)); } catch { threw = true; }
+  check(threw && loadSongFile(whole).patterns[0].length === 1, 'files: a song file cut short is refused');
+  song.patterns[1] = Array.from({ length: 100 }, () => ({ note: 0x30, cmd: 1, dur: 6 }));
+  threw = false;
+  try { saveSongFile(song); } catch { threw = true; }
+  check(threw, 'files: a pattern over 192 packed bytes is refused instead of overwriting the next one');
+  check(trackProblem([1, 0xc5, 0, 0]) !== null && trackProblem([0xc5, 1, 0, 1]) === null, 'tracks: a transpose must be followed by a pattern');
 }
 
 process.exit(fail ? 1 : 0);

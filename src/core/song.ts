@@ -82,6 +82,8 @@ export function packedPatternSize(rows: Row[]): number {
 export function packPattern(rows: Row[]): Uint8Array {
   const out: number[] = [];
   for (const r of rows) {
+    // Below 3 the byte would read as the end mark or wrap; above 66 it falls into the note range
+    if (r.dur && (r.dur < MINDUR || r.dur > MAXDUR + 1)) throw new Error(`Duration ${r.dur} is outside ${MINDUR}-${MAXDUR}`);
     if (r.note >= FIRSTNOTE) {
       if (r.cmd) out.push(r.note | 0x01, r.cmd);
       else out.push(r.note & 0xfe);
@@ -188,6 +190,48 @@ export function trackProblem(track: number[]): string | null {
   const pos = track[track.length - 1];
   if (pos >= track.length - 2) return 'loop position is outside the track';
   if (track[pos] === 0) return 'loop position points at a loop command';
+  // The player takes the byte after a transpose as a pattern number, whatever it is
+  for (let i = 0; i < track.length - 2; i++) {
+    if (track[i] < 0x80) continue;
+    const next = track[i + 1];
+    if (i + 1 >= track.length - 2 || next === 0 || next >= 0x80) return `the transpose at position ${hex2(i)} must be followed by a pattern`;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * What stops a song from being saved in the original format, or null. The editor keeps to these
+ * limits while editing; this is for songs built by a script.
+ */
+export function songLimitProblem(song: Song): string | null {
+  for (let t = 0; t < 3; t++) {
+    const tbl = song.tables[t];
+    if (tbl.left.length > MAX_TBLLEN || tbl.right.length !== tbl.left.length) return `${['Wave', 'Pulse', 'Filter'][t]} table has ${tbl.left.length} rows (the limit is ${MAX_TBLLEN})`;
+  }
+  for (let i = 0; i < MAX_PATT; i++) {
+    const rows = song.patterns[i];
+    const size = packedPatternSize(rows);
+    if (size > MAX_PATTLEN) return `Pattern ${hex2(i + 1)} packs to ${size} bytes (the limit is ${MAX_PATTLEN})`;
+    const bad = rows.find(r => r.dur && (r.dur < MINDUR || r.dur > MAXDUR));
+    if (bad) return `Pattern ${hex2(i + 1)} has a duration of ${bad.dur} (it must be ${MINDUR}-${MAXDUR})`;
+  }
+  for (let s = 0; s < MAX_SONGS; s++) {
+    const n = songTrackBytes(song.tracks[s]);
+    if (n > MAX_SONGLEN) return `Subtune ${hex2(s)} has ${n} track bytes (the limit is ${MAX_SONGLEN})`;
+  }
+  return null;
+}
+
+/** What stops a subtune's track from being exported, or null: trackProblem plus patterns that have no rows. */
+export function exportTrackProblem(song: Song, track: number[]): string | null {
+  if (!track.length) return 'is empty';
+  const p = trackProblem(track);
+  if (p) return p;
+  for (let i = 0; i < track.length - 2; i++) {
+    const v = track[i];
+    if (v > 0 && v < 0x80 && !song.patterns[v - 1]?.length) return `plays pattern ${hex2(v)}, which is empty`;
+  }
   return null;
 }
 
@@ -230,6 +274,8 @@ export function scanUsage(song: Song): Usage {
       else lastCmd = Math.max(lastCmd, r.cmd);
     }
   }
+  // The player starts out with command 1 selected, so a note before any command plays with it
+  if (lastCmd < 1 && song.patterns.some(rows => rows.length)) lastCmd = 1;
   if (lastLegato < lastCmd) lastLegato = lastCmd;
   let lastSong = 0;
   for (let s = MAX_SONGS - 1; s >= 0; s--) if (songTrackBytes(song.tracks[s]) > 0) { lastSong = s; break; }

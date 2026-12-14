@@ -5,7 +5,7 @@
 // offsets, which also copes with player builds that differ slightly from V2.03.
 
 import {
-  type Song, newSong, unpackPattern, unpackTracks, MAX_PATT, MAX_CMD, MAX_SONGS, MAX_TBLLEN,
+  type Song, newSong, unpackPattern, unpackTracks, MAX_PATT, MAX_CMD, MAX_SONGS, MAX_TBLLEN, MAXDUR, songLimitProblem,
 } from './song.ts';
 
 export interface ImportResult {
@@ -90,11 +90,26 @@ function buildSong(mem: Uint8Array, end: number, L: Layout, report: string[]): S
   for (let s = 0; s < songs; s++) {
     const e = L.songTbl + s * 5;
     const len0 = mem[e + 3], len01 = mem[e + 4];
-    const total = (s + 1 < songs ? trackAddr[s + 1] : end) - trackAddr[s];
+    let trackEnd = s + 1 < songs ? trackAddr[s + 1] : end;
+    if (s + 1 === songs) {
+      // Nothing marks the end of the last track but its own 00 + loop position: bytes after it
+      // (padding, other data) are not part of the tune
+      let p = trackAddr[s] + len01;
+      while (p < end && mem[p] !== 0) p++;
+      if (p + 2 <= end) trackEnd = p + 2;
+    }
+    const total = trackEnd - trackAddr[s];
     const lens = [len0, len01 - len0, total - len01];
     if (lens.some(n => n < 0 || n > 256)) throw new Error(`Subtune ${s} has impossible track lengths`);
     song.tracks[s] = unpackTracks(mem.subarray(trackAddr[s], trackAddr[s] + total), lens);
   }
+  // A duration byte can hold one frame more than the editor allows
+  let longDur = 0;
+  for (const rows of song.patterns) for (const r of rows) if (r.dur > MAXDUR) { r.dur = MAXDUR; longDur++; }
+  if (longDur) report.push(`${longDur} duration${longDur === 1 ? '' : 's'} over ${MAXDUR} frames shortened to ${MAXDUR}`);
+  // What the editor could not save again was not written by NinjaTracker
+  const limit = songLimitProblem(song);
+  if (limit) throw new Error(`This does not look like a NinjaTracker 2 tune (${limit})`);
   report.push(`${songs} subtune${songs === 1 ? '' : 's'}, ${patterns} patterns, ${legato} commands, tables ${waveLen}/${pulseLen}/${filtLen}`);
   return song;
 }
@@ -173,6 +188,27 @@ function importGamemusic(data: Uint8Array, report: string[]): Song | null {
       let pattEnd = lastPatt - base;
       while (pattEnd < d.length && d[pattEnd] !== 0) pattEnd++;
       if (pattEnd + 1 !== trackPtr - base) continue;
+      // With a wrong count the test above can still hold by chance: every pattern must also start
+      // right after the song table or after another pattern's end mark, and the subtunes' tracks
+      // must follow each other in order
+      const first = songTbl + n * 5;
+      let fits = true;
+      for (let i = 0; i < patterns && fits; i++) {
+        const a = (d[pattLo + i] | (d[pattHi + i] << 8)) - base;
+        fits = a === first || (a > first && a < d.length && d[a - 1] === 0);
+      }
+      for (let s = 0, at = trackPtr - base; s < n && fits; s++) {
+        const e = songTbl + s * 5;
+        const a = word(d, e) - base, len0 = d[e + 3], len01 = d[e + 4];
+        const next = s + 1 < n ? word(d, e + 5) - base : d.length;
+        // Each track ends in 00 + loop position; the third has no stored length
+        let p = a + len01;
+        if (p < next) { while (p < d.length && d[p] !== 0) p++; p += 2; }
+        fits = a === at && len0 <= len01 && p === next
+          && (len0 < 2 || d[a + len0 - 2] === 0) && (len01 - len0 < 2 || d[a + len01 - 2] === 0);
+        at = next;
+      }
+      if (!fits) continue;
       const mem = new Uint8Array(0x10000);
       mem.set(d, base);
       const L: Layout = {

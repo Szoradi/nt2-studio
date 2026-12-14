@@ -64,6 +64,7 @@ let index: Index | null = null;
 let musician = '';
 let query = '';
 let shown: ExampleTune[] = [];
+let requests = 0;
 
 const matches = (t: ExampleTune, words: string[]) => words.every(w => `${t.title} ${t.author} ${t.released}`.toLowerCase().includes(w));
 
@@ -138,6 +139,9 @@ export function wireExamples(h: ExamplesHost) {
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-k]');
     const tune = el && shown[parseInt(el.dataset.k!, 10)];
     if (!tune) return;
+    // Only the last tune clicked loads, and only while the dialog is still open: a slow download
+    // must not replace the song after the user has gone back to it
+    const request = ++requests;
     try {
       let bytes = tune.bytes;
       if (!bytes) {
@@ -145,6 +149,7 @@ export function wireExamples(h: ExamplesHost) {
         if (!res.ok) throw new Error(`could not fetch ${tune.file}`);
         bytes = new Uint8Array(await res.arrayBuffer());
       }
+      if (request !== requests || !dlg.open) return;
       dlg.close();
       host.load(tune, bytes);
     } catch (err) { host.status((err as Error).message, true); }

@@ -709,6 +709,21 @@ function usedFrequencies(song: Song, p: Prepared, outside: Set<number>): Set<num
   return used;
 }
 
+/**
+ * True when a note of the subtune, after its transpose and wavetable note offset, lies outside
+ * the frequency table (C-1 to B-7). The player then reads whatever bytes are next to the table,
+ * so the note sounds different in the editor and in each export.
+ */
+export function notesOutsideTable(song: Song, subtune = 0): boolean {
+  try {
+    const outside = new Set<number>();
+    usedFrequencies(song, prepare(song, subtune), outside);
+    return outside.size > 0;
+  } catch {
+    return false; // a subtune that cannot be followed is reported by the track checks
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Frequency table from one octave
 // ---------------------------------------------------------------------------

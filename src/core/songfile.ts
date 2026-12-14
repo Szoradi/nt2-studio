@@ -3,7 +3,7 @@
 
 import {
   type Song, type Command, type Row, newSong, packPattern, unpackPattern, packTracks, unpackTracks,
-  MAX_PATT, MAX_PATTLEN, MAX_SONGS, MAX_SONGLEN, MAX_CMD, MAX_CMDNAMELEN, MAX_TBLLEN, MINDUR,
+  MAX_PATT, MAX_PATTLEN, MAX_SONGS, MAX_SONGLEN, MAX_CMD, MAX_CMDNAMELEN, MAX_TBLLEN, MINDUR, songLimitProblem,
 } from './song.ts';
 
 const ESC = 0xbf;
@@ -49,7 +49,7 @@ function charToScreen(ch: string): number {
 const fileToDur = (d: number) => Math.max(MINDUR, d - 1);
 const durToFile = (d: number) => d + 1;
 
-function rleDecode(data: Uint8Array, start: number, size: number): Uint8Array {
+function rleDecode(data: Uint8Array, start: number, size: number, strict = false): Uint8Array {
   const out = new Uint8Array(size);
   let o = 0, p = start;
   while (p < data.length && o < size) {
@@ -60,6 +60,8 @@ function rleDecode(data: Uint8Array, start: number, size: number): Uint8Array {
     if (count === 0) count = 256;
     while (count-- > 0 && o < size) out[o++] = value;
   }
+  // A file cut short would otherwise load as a song with its later parts silently empty
+  if (strict && (o < size || p > data.length)) throw new Error('The song file is cut short: it ends before all of the song was read');
   return out;
 }
 
@@ -86,7 +88,7 @@ function rleEncode(img: Uint8Array): number[] {
 
 export function loadSongFile(data: Uint8Array): Song {
   if (!isSongFile(data)) throw new Error('Not a NinjaTracker 2 song file (missing "N2" signature)');
-  const img = rleDecode(data, 2, SONG_IMAGE_SIZE);
+  const img = rleDecode(data, 2, SONG_IMAGE_SIZE, true);
   const song = newSong();
   song.hrParam = img[OFF_HRPARAM];
   song.firstWave = img[OFF_FIRSTWAVE];
@@ -124,6 +126,8 @@ function commandUsed(c: Command): boolean {
 }
 
 export function saveSongFile(song: Song): Uint8Array {
+  const problem = songLimitProblem(song);
+  if (problem) throw new Error(`${problem}: the song cannot be saved like this`);
   const img = new Uint8Array(SONG_IMAGE_SIZE);
   for (let t = 0; t < 3; t++) {
     const tbl = song.tables[t];
